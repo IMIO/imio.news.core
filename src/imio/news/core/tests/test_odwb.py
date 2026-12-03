@@ -3,19 +3,26 @@
 from imio.news.core.rest.odwb_endpoint import News
 from imio.news.core.rest.odwb_endpoint import OdwbEndpointGet
 from imio.news.core.rest.odwb_endpoint import OdwbEntitiesEndpointGet
+from imio.news.core.testing import IMIO_NEWS_CORE_ACCEPTANCE_TESTING
 from imio.news.core.testing import IMIO_NEWS_CORE_INTEGRATION_TESTING
 from imio.news.core.tests.utils import make_named_image
 from imio.news.core.tests.utils import mock_odwb
 from plone import api
 from plone.app.testing import setRoles
+from plone.app.testing import SITE_OWNER_NAME
+from plone.app.testing import SITE_OWNER_PASSWORD
 from plone.app.testing import TEST_USER_ID
+from plone.app.testing import TEST_USER_NAME
+from plone.app.testing import TEST_USER_PASSWORD
 from plone.namedfile.file import NamedBlobImage
+from plone.restapi.testing import RelativeSession
 from unittest.mock import MagicMock
 from unittest.mock import patch
 
 import json
 import os
 import requests
+import transaction
 import unittest
 
 
@@ -324,3 +331,60 @@ class RestFunctionalTest(unittest.TestCase):
             endpoint = OdwbEntitiesEndpointGet(self.portal, self.request)
             endpoint.reply()
             self.assertEqual(len(endpoint.__datas__), 1)
+
+
+class RestPermissionsFunctionalTest(unittest.TestCase):
+    # this layer runs a real HTTP server, needed by RelativeSession
+    layer = IMIO_NEWS_CORE_ACCEPTANCE_TESTING
+
+    def setUp(self):
+        self.portal = self.layer["portal"]
+        # publishing a news item sends it to ODWB: never reach odwb.be in tests
+        patcher = patch(
+            "requests.post", return_value=MagicMock(status_code=200, text="")
+        )
+        self.mock_post = patcher.start()
+        self.addCleanup(patcher.stop)
+        self.api_session = RelativeSession(self.portal.absolute_url())
+        self.api_session.headers.update({"Accept": "application/json"})
+        self.addCleanup(self.api_session.close)
+        setRoles(self.portal, TEST_USER_ID, ["Manager"])
+        entity = api.content.create(
+            container=self.portal, type="imio.news.Entity", title="Entity"
+        )
+        news_folder = api.content.create(
+            container=entity, type="imio.news.NewsFolder", title="NewsFolder"
+        )
+        news_item = api.content.create(
+            container=news_folder, type="imio.news.NewsItem", title="NewsItem"
+        )
+        api.content.transition(news_item, "publish")
+        setRoles(self.portal, TEST_USER_ID, ["Member"])
+        transaction.commit()
+        self.mock_post.reset_mock()
+
+    def test_anonymous_cannot_send_to_odwb(self):
+        for endpoint in ("@odwb", "@odwb_entities"):
+            response = self.api_session.get(endpoint)
+            self.assertEqual(response.status_code, 401)
+        self.mock_post.assert_not_called()
+
+    def test_member_cannot_send_to_odwb(self):
+        self.api_session.auth = (TEST_USER_NAME, TEST_USER_PASSWORD)
+        for endpoint in ("@odwb", "@odwb_entities"):
+            response = self.api_session.get(endpoint)
+            self.assertEqual(response.status_code, 401)
+        self.mock_post.assert_not_called()
+
+    def test_manager_can_send_to_odwb(self):
+        # test server runs on localhost (= local environment)
+        api.portal.set_registry_record(
+            "imio.smartweb.common.activate_sending_data_to_odwb_for_staging", True
+        )
+        transaction.commit()
+        self.api_session.auth = (SITE_OWNER_NAME, SITE_OWNER_PASSWORD)
+        for endpoint in ("@odwb", "@odwb_entities"):
+            self.mock_post.reset_mock()
+            response = self.api_session.get(endpoint)
+            self.assertEqual(response.status_code, 200)
+            self.mock_post.assert_called_once()
